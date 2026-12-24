@@ -29,7 +29,8 @@ type Conn3x struct {
 	// Stop, closed after ctx is done, interrupts conn3x a second time,
 	// which from Conn3x v0.64.0 kills its running steps at once and saves
 	// its state. It's killed if it hasn't exited 30s after that, or after
-	// Grace, whichever comes first. Nil never sends a second interrupt.
+	// Grace, whichever comes first. Nil never sends a second interrupt. On
+	// Windows, where ctx kills conn3x outright, Stop has nothing left to do.
 	Stop <-chan struct{}
 }
 

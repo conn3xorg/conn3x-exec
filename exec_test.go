@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -245,8 +246,12 @@ func TestRunStopInterruptsAgain(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v", err)
 	}
-	if fmt.Sprint(types) != "[apply_start interrupted]" {
-		t.Errorf("events %v", types)
+	want := "[apply_start interrupted]"
+	if runtime.GOOS == "windows" {
+		want = "[apply_start]" // killed at the first: Windows can't interrupt
+	}
+	if fmt.Sprint(types) != want {
+		t.Errorf("events %v, want %s", types, want)
 	}
 	if time.Since(start) > 10*time.Second {
 		t.Error("the second interrupt didn't end conn3x")
