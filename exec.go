@@ -38,6 +38,10 @@ type Conn3x struct {
 // Tests shorten it.
 var stopKill = 30 * time.Second
 
+// stopGap is the least time between the two interrupts. Two SIGINTs sent
+// together can arrive as one, as a pending signal isn't queued twice.
+const stopGap = time.Second
+
 // ExitError is conn3x exiting with a status other than 0. Diagnostics are
 // the errors the stream carried. plan -detailed-exitcode exits 2 when
 // there are changes, which is this error with Code 2.
@@ -160,7 +164,8 @@ func (c *Conn3x) run(ctx context.Context, fn func(Event) error, stream, command 
 }
 
 // stop sends conn3x its second interrupt when Stop is closed after ctx is
-// done, and kills it stopKill later, until exited is closed.
+// done, at least stopGap after the first, and kills it stopKill later,
+// until exited is closed.
 func (c *Conn3x) stop(ctx context.Context, cmd *exec.Cmd, exited <-chan struct{}) {
 	if c.Stop == nil {
 		return
@@ -170,10 +175,18 @@ func (c *Conn3x) stop(ctx context.Context, cmd *exec.Cmd, exited <-chan struct{}
 	case <-exited:
 		return
 	}
+	first := time.Now() // about when ctx's interrupt went
 	select {
 	case <-c.Stop:
 	case <-exited:
 		return
+	}
+	if d := stopGap - time.Since(first); d > 0 {
+		select {
+		case <-time.After(d):
+		case <-exited:
+			return
+		}
 	}
 	if err := cmd.Process.Signal(os.Interrupt); err != nil {
 		cmd.Process.Kill() // Windows can't interrupt

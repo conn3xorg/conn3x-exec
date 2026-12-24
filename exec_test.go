@@ -224,37 +224,43 @@ func TestRealConn3x(t *testing.T) {
 }
 
 // Closing Stop after the first interrupt sends a second, which ends a
-// conn3x that outlasted the first, long before Grace.
+// conn3x that outlasted the first, long before Grace. Closed with ctx,
+// the second still comes as a second, not merged into the first.
 func TestRunStopInterruptsAgain(t *testing.T) {
-	c := fake(t, "twice")
-	c.Grace = time.Minute
-	stop := make(chan struct{})
-	c.Stop = stop
-	ctx, cancel := context.WithCancel(context.Background())
-	start := time.Now()
-	var types []string
-	err := c.Run(ctx, func(ev Event) error {
-		types = append(types, ev.Type)
-		switch ev.Type {
-		case "apply_start":
-			cancel()
-		case "interrupted":
-			close(stop)
+	for _, together := range []bool{false, true} {
+		c := fake(t, "twice")
+		c.Grace = time.Minute
+		stop := make(chan struct{})
+		c.Stop = stop
+		ctx, cancel := context.WithCancel(context.Background())
+		start := time.Now()
+		var types []string
+		err := c.Run(ctx, func(ev Event) error {
+			types = append(types, ev.Type)
+			switch {
+			case ev.Type == "apply_start":
+				cancel()
+				if together {
+					close(stop)
+				}
+			case ev.Type == "interrupted" && !together:
+				close(stop)
+			}
+			return nil
+		}, "apply")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("together %v: got %v", together, err)
 		}
-		return nil
-	}, "apply")
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("got %v", err)
-	}
-	want := "[apply_start interrupted]"
-	if runtime.GOOS == "windows" {
-		want = "[apply_start]" // killed at the first: Windows can't interrupt
-	}
-	if fmt.Sprint(types) != want {
-		t.Errorf("events %v, want %s", types, want)
-	}
-	if time.Since(start) > 10*time.Second {
-		t.Error("the second interrupt didn't end conn3x")
+		want := "[apply_start interrupted]"
+		if runtime.GOOS == "windows" {
+			want = "[apply_start]" // killed at the first: Windows can't interrupt
+		}
+		if fmt.Sprint(types) != want {
+			t.Errorf("together %v: events %v, want %s", together, types, want)
+		}
+		if time.Since(start) > 10*time.Second {
+			t.Errorf("together %v: the second interrupt didn't end conn3x", together)
+		}
 	}
 }
 
