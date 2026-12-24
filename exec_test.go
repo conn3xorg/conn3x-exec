@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +67,27 @@ func TestMain(m *testing.M) {
 		}
 		fmt.Fprintln(out, `{"type":"apply_start"}`)
 		time.Sleep(time.Minute)
+	case "slow":
+		// Runs 2 s, past stopGap, and fails if it's interrupted.
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, os.Interrupt)
+		select {
+		case <-ch:
+			os.Exit(1)
+		case <-time.After(2 * time.Second):
+		}
+	case "timed":
+		// Says how long after the first interrupt each one came, and ends
+		// at the second.
+		ch := make(chan os.Signal, 2)
+		signal.Notify(ch, os.Interrupt)
+		fmt.Println(`{"type":"apply_start"}`)
+		<-ch
+		first := time.Now()
+		fmt.Println(`{"type":"interrupted","@message":"0"}`)
+		<-ch
+		fmt.Printf("{\"type\":\"interrupted\",\"@message\":\"%d\"}\n", time.Since(first).Milliseconds())
+		os.Exit(1)
 	case "wait":
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, os.Interrupt)
@@ -298,13 +320,49 @@ func TestRunStopKills(t *testing.T) {
 	}
 }
 
-// Stop closed before ctx is done sends nothing: conn3x runs to the end.
+// Stop closed before ctx is done sends nothing: conn3x runs to the end,
+// longer than stopGap, without an interrupt.
 func TestRunStopWaitsForCancel(t *testing.T) {
-	c := fake(t, "apply")
+	c := fake(t, "slow")
 	stop := make(chan struct{})
 	close(stop)
 	c.Stop = stop
 	if err := c.Run(context.Background(), func(Event) error { return nil }, "apply"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Stop closed with ctx still leaves stopGap between the two interrupts,
+// so they can't arrive as one. Measured by the fake, as two SIGINTs a
+// moment apart may or may not merge.
+func TestRunStopGap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows can't interrupt")
+	}
+	c := fake(t, "timed")
+	c.Grace = time.Minute
+	stop := make(chan struct{})
+	c.Stop = stop
+	ctx, cancel := context.WithCancel(context.Background())
+	var gaps []string
+	err := c.Run(ctx, func(ev Event) error {
+		switch ev.Type {
+		case "apply_start":
+			cancel()
+			close(stop)
+		case "interrupted":
+			gaps = append(gaps, ev.Message)
+		}
+		return nil
+	}, "apply")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v", err)
+	}
+	if len(gaps) != 2 {
+		t.Fatalf("interrupts seen %v, want 2", gaps)
+	}
+	// Less than stopGap by the time the first takes to reach the fake.
+	if ms, _ := strconv.Atoi(gaps[1]); ms < 800 {
+		t.Errorf("second interrupt %d ms after the first, want about %v", ms, stopGap)
 	}
 }
