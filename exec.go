@@ -26,7 +26,16 @@ type Conn3x struct {
 	// Grace is how long conn3x gets to stop after an interrupt when ctx is
 	// done, releasing its state lock, before it's killed. Zero means 30s.
 	Grace time.Duration
+	// Stop, closed after ctx is done, interrupts conn3x a second time,
+	// which from Conn3x v0.64.0 kills its running steps at once and saves
+	// its state. It's killed if it hasn't exited 30s after that, or after
+	// Grace, whichever comes first. Nil never sends a second interrupt.
+	Stop <-chan struct{}
 }
+
+// stopKill is how long conn3x gets to exit after the second interrupt.
+// Tests shorten it.
+var stopKill = 30 * time.Second
 
 // ExitError is conn3x exiting with a status other than 0. Diagnostics are
 // the errors the stream carried. plan -detailed-exitcode exits 2 when
@@ -103,6 +112,8 @@ func (c *Conn3x) run(ctx context.Context, fn func(Event) error, stream, command 
 		})
 	}
 	var readErr, waitErr error
+	// stopped is closed once stop, started with conn3x, has returned.
+	exited, stopped := make(chan struct{}), make(chan struct{})
 	if stream == "" {
 		out, err := cmd.StdoutPipe()
 		if err != nil {
@@ -111,8 +122,11 @@ func (c *Conn3x) run(ctx context.Context, fn func(Event) error, stream, command 
 		if err := cmd.Start(); err != nil {
 			return err
 		}
+		go func() { c.stop(ctx, cmd, exited); close(stopped) }()
 		readErr = read(out)
 		waitErr = cmd.Wait()
+		close(exited)
+		<-stopped
 	} else {
 		f, err := os.Create(stream)
 		if err != nil {
@@ -122,10 +136,11 @@ func (c *Conn3x) run(ctx context.Context, fn func(Event) error, stream, command 
 		if err := cmd.Start(); err != nil {
 			return err
 		}
-		exited := make(chan struct{})
+		go func() { c.stop(ctx, cmd, exited); close(stopped) }()
 		go func() { waitErr = cmd.Wait(); close(exited) }()
 		readErr = read(follow{f, exited})
 		<-exited
+		<-stopped
 	}
 	if fnErr != nil {
 		return fnErr
@@ -141,6 +156,35 @@ func (c *Conn3x) run(ctx context.Context, fn func(Event) error, stream, command 
 		return waitErr
 	}
 	return readErr
+}
+
+// stop sends conn3x its second interrupt when Stop is closed after ctx is
+// done, and kills it stopKill later, until exited is closed.
+func (c *Conn3x) stop(ctx context.Context, cmd *exec.Cmd, exited <-chan struct{}) {
+	if c.Stop == nil {
+		return
+	}
+	select {
+	case <-ctx.Done():
+	case <-exited:
+		return
+	}
+	select {
+	case <-c.Stop:
+	case <-exited:
+		return
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		cmd.Process.Kill() // Windows can't interrupt
+		return
+	}
+	t := time.NewTimer(stopKill)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		cmd.Process.Kill()
+	case <-exited:
+	}
 }
 
 // follow reads a file another process is still writing, waiting at its

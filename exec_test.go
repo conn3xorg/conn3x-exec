@@ -47,6 +47,24 @@ func TestMain(m *testing.M) {
 	case "fail":
 		fmt.Println(`{"@level":"error","@message":"Error: no host","diagnostic":{"severity":"error","summary":"no host","detail":""},"type":"diagnostic"}`)
 		os.Exit(2)
+	case "twice":
+		// The first interrupt only says so; the second ends it. Deaf
+		// ignores both.
+		ch := make(chan os.Signal, 2)
+		signal.Notify(ch, os.Interrupt)
+		fmt.Println(`{"type":"apply_start"}`)
+		<-ch
+		fmt.Println(`{"type":"interrupted"}`)
+		<-ch
+		os.Exit(1)
+	case "deaf":
+		signal.Ignore(os.Interrupt)
+		out := os.Stdout
+		if path, ok := strings.CutPrefix(os.Args[2], "-json-into="); ok {
+			out, _ = os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+		}
+		fmt.Fprintln(out, `{"type":"apply_start"}`)
+		time.Sleep(time.Minute)
 	case "wait":
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, os.Interrupt)
@@ -201,5 +219,81 @@ func TestRealConn3x(t *testing.T) {
 	}, "plan")
 	if err != nil || version == "" || sum == nil || sum.Operation != "plan" {
 		t.Fatalf("err %v, version %q, summary %+v", err, version, sum)
+	}
+}
+
+// Closing Stop after the first interrupt sends a second, which ends a
+// conn3x that outlasted the first, long before Grace.
+func TestRunStopInterruptsAgain(t *testing.T) {
+	c := fake(t, "twice")
+	c.Grace = time.Minute
+	stop := make(chan struct{})
+	c.Stop = stop
+	ctx, cancel := context.WithCancel(context.Background())
+	start := time.Now()
+	var types []string
+	err := c.Run(ctx, func(ev Event) error {
+		types = append(types, ev.Type)
+		switch ev.Type {
+		case "apply_start":
+			cancel()
+		case "interrupted":
+			close(stop)
+		}
+		return nil
+	}, "apply")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v", err)
+	}
+	if fmt.Sprint(types) != "[apply_start interrupted]" {
+		t.Errorf("events %v", types)
+	}
+	if time.Since(start) > 10*time.Second {
+		t.Error("the second interrupt didn't end conn3x")
+	}
+}
+
+// A conn3x deaf to both interrupts is killed stopKill after Stop.
+func TestRunStopKills(t *testing.T) {
+	old := stopKill
+	stopKill = 500 * time.Millisecond
+	t.Cleanup(func() { stopKill = old })
+	for _, into := range []bool{false, true} {
+		c := fake(t, "deaf")
+		c.Grace = time.Minute
+		stop := make(chan struct{})
+		c.Stop = stop
+		ctx, cancel := context.WithCancel(context.Background())
+		fn := func(ev Event) error {
+			if ev.Type == "apply_start" {
+				cancel()
+				close(stop)
+			}
+			return nil
+		}
+		start := time.Now()
+		var err error
+		if into {
+			err = c.RunInto(ctx, fn, t.TempDir()+"/stream.json", "apply")
+		} else {
+			err = c.Run(ctx, fn, "apply")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("into %v: got %v", into, err)
+		}
+		if d := time.Since(start); d > 10*time.Second {
+			t.Errorf("into %v: killed after %v, want about %v", into, d, stopKill)
+		}
+	}
+}
+
+// Stop closed before ctx is done sends nothing: conn3x runs to the end.
+func TestRunStopWaitsForCancel(t *testing.T) {
+	c := fake(t, "apply")
+	stop := make(chan struct{})
+	close(stop)
+	c.Stop = stop
+	if err := c.Run(context.Background(), func(Event) error { return nil }, "apply"); err != nil {
+		t.Fatal(err)
 	}
 }
